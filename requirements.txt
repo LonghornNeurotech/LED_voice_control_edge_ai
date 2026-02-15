@@ -16,11 +16,19 @@ scikit-learn>=1.3.0
 pandas>=2.0.0
 
 # Raspberry Pi GPIO
-RPi.GPIO>=0.7.1
+# RPi.GPIO>=0.7.1
+# gpiozero>=2.0
+lgpio>=0.2.2 ; platform_machine == "aarch64" 
 
 # Utilities
 pynput>=1.7.6
 tqdm>=4.65.0
+
+# Edge Deployment
+executorch>=0.1.0
+
+# Visualization
+matplotlib>=3.7.0
 
 # Optional: Model Visualization
 # torchviz>=0.0.2

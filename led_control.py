@@ -1,54 +1,62 @@
-"""
-LED control script for USB microphone recorder.
-Controls LED 1 based on voice recording status.
-"""
-
-import RPi.GPIO as GPIO
+import os
 import time
 
-# GPIO pin for LED 1 (USB mic recorder)
-LED_PIN = 18  # Change this to match your circuit
+class LEDController:
+    def __init__(self):
+        # Using the ACT LED (Green) - Active Low (0=ON, 1=OFF)
+        self.led_root = "/sys/class/leds/ACT"
+        self.brightness_path = f"{self.led_root}/brightness"
+        self.trigger_path = f"{self.led_root}/trigger"
+        self.max_brightness_path = f"{self.led_root}/max_brightness"
+        self.off_value = "1" # Default OFF (since inverted)
 
-def setup():
-    """Initialize GPIO pins."""
-    GPIO.setmode(GPIO.BCM)
-    GPIO.setup(LED_PIN, GPIO.OUT)
-    GPIO.output(LED_PIN, GPIO.LOW)
-    print(f"LED initialized on GPIO {LED_PIN}")
+        if os.path.exists(self.brightness_path):
+            print(f"LED Controller initialized at: {self.led_root} (Active Low)")
+            
+            # Read max brightness for OFF state
+            if os.path.exists(self.max_brightness_path):
+                try:
+                    with open(self.max_brightness_path, 'r') as f:
+                        self.off_value = f.read().strip()
+                except:
+                    pass
 
-def turn_on():
-    """Turn LED on."""
-    GPIO.output(LED_PIN, GPIO.HIGH)
-    print("LED ON")
+            # Disable trigger
+            try:
+                with open(self.trigger_path, 'w') as f:
+                    f.write('none')
+            except Exception as e:
+                print(f"Could not disable LED trigger: {e}")
+            
+            # Start OFF
+            self.turn_off()
+        else:
+            print("Internal LED path not found!")
+            self.brightness_path = None
 
-def turn_off():
-    """Turn LED off."""
-    GPIO.output(LED_PIN, GPIO.LOW)
-    print("LED OFF")
+    def turn_on(self):
+        if self.brightness_path:
+            try:
+                # INVERTED: 0 turns ON
+                with open(self.brightness_path, 'w') as f:
+                    f.write("0") 
+            except Exception as e:
+                print(f"Failed to turn LED ON: {e}")
 
-def toggle():
-    """Toggle LED state."""
-    current_state = GPIO.input(LED_PIN)
-    GPIO.output(LED_PIN, not current_state)
-    print(f"LED {'ON' if not current_state else 'OFF'}")
+    def turn_off(self):
+        if self.brightness_path:
+            try:
+                # INVERTED: Max brightness turns OFF
+                with open(self.brightness_path, 'w') as f:
+                    f.write(self.off_value)
+            except Exception as e:
+                print(f"Failed to turn LED OFF: {e}")
 
-def cleanup():
-    """Cleanup GPIO pins."""
-    GPIO.cleanup()
-    print("GPIO cleaned up")
-
-# Test function
-if __name__ == "__main__":
-    try:
-        setup()
-        print("Testing LED...")
-        for i in range(5):
-            turn_on()
-            time.sleep(0.5)
-            turn_off()
-            time.sleep(0.5)
-    except KeyboardInterrupt:
-        print("\nStopping...")
-    finally:
-        cleanup()
-
+    def cleanup(self):
+        # Restore default trigger
+        if self.trigger_path:
+            try:
+                with open(self.trigger_path, 'w') as f:
+                    f.write('mmc0') 
+            except:
+                pass

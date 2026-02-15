@@ -1,4 +1,4 @@
-import sounddevice as sd
+from usb_microphone_driver import USBMicrophoneDriver
 import soundfile as sf
 import numpy as np
 import os
@@ -10,6 +10,13 @@ import time
 SAMPLE_RATE = 16000  # 16kHz is standard for speech
 DURATION = 2.0  # seconds per recording
 OUTPUT_DIR = "voice_data"
+
+# Initialize Microphone Driver
+try:
+    mic_driver = USBMicrophoneDriver(sample_rate=SAMPLE_RATE)
+except Exception as e:
+    print(f"Error initializing microphone: {e}")
+    exit(1)
 
 # Create output directories
 os.makedirs(f"{OUTPUT_DIR}/pi_on", exist_ok=True)
@@ -30,11 +37,7 @@ current_label = None
 def record_audio():
     """Record audio for DURATION seconds"""
     print(f"🔴 Recording {current_label}...")
-    audio = sd.rec(int(DURATION * SAMPLE_RATE), 
-                   samplerate=SAMPLE_RATE, 
-                   channels=1, 
-                   dtype='float32')
-    sd.wait()
+    audio = mic_driver.record_seconds(DURATION)
     return audio
 
 def save_recording(audio, label):

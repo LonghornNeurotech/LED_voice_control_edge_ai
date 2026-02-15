@@ -1,274 +1,181 @@
 """
-Real-time inference script for voice-controlled LED.
-Runs on Raspberry Pi 4B to detect voice commands and control LED.
+ExecuTorch-based Inference Script for Raspberry Pi.
 """
-
-import argparse
-import torch
 import numpy as np
+import torch
 import time
-from collections import deque
-from typing import Optional, Tuple
 import sys
 import os
+import argparse
+from typing import Optional
+from collections import deque
+from scipy import signal
+import librosa
 
-# Add parent directory to path
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+# Try to import executorch (must be installed on Pi)
+try:
+    from executorch.runtime import Runtime
+except ImportError:
+    print("executorch module not found.")
+    sys.exit(1)
 
-from preprocessing.preprocessing import VoicePreprocessor
-from model.architecture import VoiceClassifier
-from led_control_inmp441 import setup, turn_on, turn_off, cleanup
-from microphone_driver import INMP441Driver
+# Import hardware drivers
+try:
+    from led_control import LEDController
+    from usb_microphone_driver import USBMicrophoneDriver
+except ImportError:
+    print("Hardware drivers not found. Running in simulation mode (no LED/Mic).")
+    LEDController = None
+    USBMicrophoneDriver = None
 
+# =================================================================
+# PREPROCESSOR
+# =================================================================
+class VoicePreprocessor:
+    def __init__(self, sample_rate: int = 16000, n_mfcc: int = 20):
+        self.sample_rate = sample_rate
+        self.n_mfcc = n_mfcc
 
-class PredictionSmoother:
-    """Smooth predictions to prevent LED flickering."""
-    
-    def __init__(self, window_size: int = 5, confidence_threshold: float = 0.7):
-        """
-        Initialize prediction smoother.
-        
-        Args:
-            window_size: Number of predictions to average
-            confidence_threshold: Minimum confidence to trigger action
-        """
-        self.window_size = window_size
-        self.confidence_threshold = confidence_threshold
-        self.prediction_history = deque(maxlen=window_size)
-        self.current_state = None  # 0: off, 1: on, 2: background
-    
-    def add_prediction(self, prediction: int, confidence: float):
-        """
-        Add a new prediction to the history.
-        
-        Args:
-            prediction: Predicted class (0: pi_on, 1: pi_off, 2: background)
-            confidence: Prediction confidence
-        """
-        if confidence >= self.confidence_threshold:
-            self.prediction_history.append(prediction)
-        else:
-            # Low confidence predictions are treated as background
-            self.prediction_history.append(2)
-    
-    def get_smoothed_prediction(self) -> Optional[int]:
-        """
-        Get smoothed prediction based on history.
-        
-        Returns:
-            Smoothed prediction or None if uncertain
-        """
-        if len(self.prediction_history) < self.window_size:
-            return None
-        
-        # Get most common prediction in window
-        predictions = list(self.prediction_history)
-        most_common = max(set(predictions), key=predictions.count)
-        
-        # Only return if it appears in majority of window
-        count = predictions.count(most_common)
-        if count >= self.window_size * 0.6:  # 60% threshold
-            return most_common
-        
-        return None
+    def normalize(self, audio: np.ndarray) -> np.ndarray:
+        max_val = np.max(np.abs(audio))
+        if max_val > 0:
+            return audio / max_val
+        return audio
 
+    # NOTE: trim_silence removed from default pipeline to ensure fixed input size!
+    def trim_silence(self, audio: np.ndarray, top_db: int = 20) -> np.ndarray:
+        trimmed, _ = librosa.effects.trim(audio, top_db=top_db)
+        return trimmed
 
-def load_model(model_path: str, device: torch.device) -> torch.nn.Module:
-    """
-    Load trained model.
-    
-    Args:
-        model_path: Path to model weights file
-        device: Device to load model on
-        
-    Returns:
-        Loaded model
-    """
-    # Initialize model (adjust input_size based on your feature extraction)
-    # TODO: Update input_size to match your trained model
-    model = VoiceClassifier(input_size=128, num_classes=3)
-    
-    # Load weights
-    model.load_state_dict(torch.load(model_path, map_location=device))
-    model.eval()
-    model.to(device)
-    
-    return model
+    def butter_bandpass(self, audio, fs, order=5, lowcut=80, highcut=8000):
+        nyq = 0.5 * fs
+        if highcut >= nyq:
+            highcut = nyq - 1  # Fix for filter stability
+            
+        low = lowcut / nyq
+        high = highcut / nyq
+        b, a = signal.butter(order, [low, high], btype='band')
+        y = signal.lfilter(b, a, audio)
+        return y
 
+    def preprocess(self, audio: np.ndarray) -> np.ndarray:
+        # Just filter and normalize. Do NOT trim silence here.
+        audio = self.butter_bandpass(audio, self.sample_rate)
+        audio = self.normalize(audio)
+        return audio
 
-def preprocess_audio(audio: np.ndarray, preprocessor: VoicePreprocessor) -> torch.Tensor:
-    """
-    Preprocess audio for inference.
-    
-    Args:
-        audio: Raw audio signal
-        preprocessor: VoicePreprocessor instance
-        
-    Returns:
-        Preprocessed features as tensor
-    """
-    # Apply preprocessing pipeline
-    processed = preprocessor.preprocess(audio)
-    features = preprocessor.extract_features(processed)
-    
-    # Convert to tensor and add batch dimension
-    features_tensor = torch.FloatTensor(features).unsqueeze(0)
-    
-    return features_tensor
+    def extract_features(self, audio: np.ndarray) -> np.ndarray:
+        mfccs = librosa.feature.mfcc(
+            y=audio,
+            sr=self.sample_rate,
+            n_mfcc=self.n_mfcc,
+            n_fft=400,
+            hop_length=160
+        )
+        return mfccs
 
-
-def run_inference(
-    model: torch.nn.Module,
-    audio: np.ndarray,
-    preprocessor: VoicePreprocessor,
-    device: torch.device
-) -> Tuple[int, float]:
-    """
-    Run inference on audio.
-    
-    Args:
-        model: Trained model
-        audio: Audio signal
-        preprocessor: VoicePreprocessor instance
-        device: Device to run inference on
-        
-    Returns:
-        Tuple of (predicted_class, confidence)
-    """
-    # Preprocess audio
-    features = preprocess_audio(audio, preprocessor)
-    features = features.to(device)
-    
-    # Run inference
-    with torch.no_grad():
-        output = model(features)
-        probabilities = torch.softmax(output, dim=1)
-        confidence, predicted = torch.max(probabilities, 1)
-    
-    return predicted.item(), confidence.item()
-
-
+# =================================================================
+# MAIN INFERENCE LOGIC
+# =================================================================
 def main():
-    parser = argparse.ArgumentParser(description='Real-time voice command inference')
-    parser.add_argument('--model_path', type=str, default='model/weights/best_model.pt',
-                        help='Path to trained model weights')
-    parser.add_argument('--sample_rate', type=int, default=16000,
-                        help='Audio sample rate (default: 16000)')
-    parser.add_argument('--buffer_duration', type=float, default=2.0,
-                        help='Audio buffer duration in seconds (default: 2.0)')
-    parser.add_argument('--confidence_threshold', type=float, default=0.7,
-                        help='Minimum confidence to trigger action (default: 0.7)')
-    parser.add_argument('--smoothing_window', type=int, default=5,
-                        help='Number of predictions to average (default: 5)')
-    
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--model', type=str, default='keyword_model.pte', help='Path to .pte model')
     args = parser.parse_args()
+
+    # Initialize Hardware
+    mic = USBMicrophoneDriver() if USBMicrophoneDriver else None
+    led = LEDController() if LEDController else None
     
-    # Setup device
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    print(f"Using device: {device}")
-    
-    # Load model
-    print(f"Loading model from {args.model_path}...")
+    # Initialize Model
+    print(f"Loading ExecuTorch model: {args.model}...")
     try:
-        model = load_model(args.model_path, device)
-        print("✅ Model loaded successfully")
+        runtime = Runtime.get()
+        program = runtime.load_program(args.model)
+        method_name = "forward"
+        print(f"  -> Loading method: {method_name}")
+        model_method = program.load_method(method_name)
     except Exception as e:
-        print(f"❌ Error loading model: {e}")
+        print(f"Failed to load ExecuTorch model: {e}")
         return
+
+    # Initialize Preprocessor
+    preprocessor = VoicePreprocessor()
     
-    # Initialize preprocessing
-    preprocessor = VoicePreprocessor(sample_rate=args.sample_rate)
-    
-    # Initialize microphone driver
-    print("Initializing microphone...")
-    try:
-        mic_driver = INMP441Driver(sample_rate=args.sample_rate)
-        mic_driver.start_stream()
-        print("✅ Microphone initialized")
-    except Exception as e:
-        print(f"❌ Error initializing microphone: {e}")
-        print("Make sure I2S is enabled and microphone is connected")
-        return
-    
-    # Initialize LED control
-    print("Initializing LED...")
-    try:
-        setup()
-        print("✅ LED initialized")
-    except Exception as e:
-        print(f"⚠️  Warning: LED initialization failed: {e}")
-        print("Continuing without LED control...")
-    
-    # Initialize prediction smoother
-    smoother = PredictionSmoother(
-        window_size=args.smoothing_window,
-        confidence_threshold=args.confidence_threshold
-    )
-    
-    print("\n" + "=" * 60)
-    print("VOICE COMMAND INFERENCE - RUNNING")
-    print("=" * 60)
-    print("Say 'Pi on' to turn LED on")
-    print("Say 'Pi off' to turn LED off")
-    print("Press Ctrl+C to stop")
-    print("=" * 60)
-    print()
-    
-    # Audio buffer
-    buffer_size = int(args.buffer_duration * args.sample_rate)
-    audio_buffer = deque(maxlen=buffer_size)
+    print("Listening...")
+    print("'Pi On' -> LED ON | 'Pi Off' -> LED OFF")
     
     try:
         while True:
-            # Read audio chunk
-            audio_chunk = mic_driver.read_audio()
-            audio_buffer.extend(audio_chunk)
+            if mic:
+                print("Listening...", end='\r')
+                audio = mic.record_seconds(2.0)
+            else:
+                print("Using simulated audio...")
+                time.sleep(2)
+                audio = np.random.uniform(-0.1, 0.1, 32000).astype(np.float32)
+
+            # Check Audio Volume
+            max_amp = np.max(np.abs(audio))
+            if max_amp < 0.01:
+                print(f"Audio too quiet (Max: {max_amp:.4f}). Speak closer!")
             
-            # When buffer is full, run inference
-            if len(audio_buffer) >= buffer_size:
-                audio_array = np.array(list(audio_buffer))
-                
-                # Run inference
-                prediction, confidence = run_inference(
-                    model, audio_array, preprocessor, device
-                )
-                
-                # Add to smoother
-                smoother.add_prediction(prediction, confidence)
-                
-                # Get smoothed prediction
-                smoothed = smoother.get_smoothed_prediction()
-                
-                if smoothed is not None and smoothed != smoother.current_state:
-                    smoother.current_state = smoothed
-                    
-                    if smoothed == 0:  # pi_on
-                        print("🔵 Detected: 'Pi on' (confidence: {:.2f})".format(confidence))
-                        try:
-                            turn_on()
-                        except:
-                            pass
-                    elif smoothed == 1:  # pi_off
-                        print("🔴 Detected: 'Pi off' (confidence: {:.2f})".format(confidence))
-                        try:
-                            turn_off()
-                        except:
-                            pass
-                    # smoothed == 2 is background, no action
+            # Pad to 32000 samples BEFORE feature extraction!
+            target_len = 32000
             
-            time.sleep(0.1)  # Small delay to prevent excessive CPU usage
+            # Apply basic preprocessing (filter/norm)
+            processed = preprocessor.preprocess(audio)
+            
+            # Pad/Trim to exact length
+            if len(processed) < target_len:
+                processed = np.pad(processed, (0, target_len - len(processed)))
+            else:
+                processed = processed[:target_len]
+                
+            # Extract Features (MFCC)
+            # Input: (32000,) -> Output: (20, 201)
+            features = preprocessor.extract_features(processed)
+            
+            # Prepare Tensor Input
+            # Shape: (1, 1, 20, 201)
+            input_numpy = features[np.newaxis, np.newaxis, :, :].astype(np.float32)
+            input_tensor = torch.from_numpy(input_numpy)
+            
+            # Inference
+            outputs = model_method.execute([input_tensor])
+            logits = outputs[0]
+            
+            if hasattr(logits, 'numpy'):
+                logits = logits.numpy()
+            
+            # Softmax
+            exp_logits = np.exp(logits - np.max(logits))
+            probs = exp_logits / exp_logits.sum()
+            
+            # Helper to handle output shape variations
+            if probs.ndim == 2:
+                probs = probs[0]
+            
+            pred_idx = np.argmax(probs)
+            confidence = probs[pred_idx]
+
+            classes = ['Pi On', 'Pi Off', 'Background']
+            label = classes[pred_idx]
+            
+            print(f"Scores: On={probs[0]:.2f} | Off={probs[1]:.2f} | Bg={probs[2]:.2f} -> {label}")
+
+            # Action
+            if confidence > 0.4: # Lowered threshold
+                if label == 'Pi On' and led:
+                    print("TURNING LED ON")
+                    led.turn_on()
+                elif label == 'Pi Off' and led:
+                    print("TURNING LED OFF")
+                    led.turn_off()
             
     except KeyboardInterrupt:
-        print("\n\nStopping inference...")
-    finally:
-        mic_driver.cleanup()
-        try:
-            cleanup()
-        except:
-            pass
-        print("✅ Cleanup complete")
+        print("\nStopping...")
+        if led: led.cleanup()
+        if mic: mic.terminate()
 
-
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
-
