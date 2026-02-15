@@ -1,102 +1,98 @@
-# Voice-Controlled LED - Raspberry Pi 4B/5 Edge AI Project
+# Voice-Controlled LED with ExecuTorch & Raspberry Pi
 
-A machine learning project that enables voice-activated LED control using a Raspberry Pi (Compatible with 4B and 5). The system detects the keywords "Pi on" and "Pi off" using a quantized PyTorch model running directly on the Raspberry Pi.
+edge-AI project that enables voice-activated control of a Raspberry Pi's LED. The system detects the keywords "Pi on" and "Pi off" using a quantized PyTorch model exported via **ExecuTorch**
 
-## Overview
-
-This project implements a voice-controlled LED system that:
-- Acquires audio signals using a **USB Microphone** (e.g., SunFounder USB 2.0 Mini Microphone)
-- Trains a machine learning model to detect "Pi on" and "Pi off" commands
-- Runs real-time inference on the Raspberry Pi to control LEDs
-- Uses **`gpiozero`** for seamless compatibility with both RPi 4B and RPi 5
+## Features
+- **Real-Time Voice Recognition**: Detects custom keywords ("Pi on", "Pi off") within 2-second audio windows.
+- **On-Device Inference**: Uses `ExecuTorch` for efficient, low-latency execution on Raspberry Pi (4B/5).
+- **Internal LED Control**: Toggles the Raspberry Pi's onboard ACT LED (Green) by default.
+- **Data Collection Tools**: Includes a script to easily record your own voice dataset.
 
 ## Hardware Requirements
-
-- **Raspberry Pi 4B** OR **Raspberry Pi 5**
-- **USB Microphone** (SunFounder USB 2.0 Mini or similar plug-and-play mic)
-- **1 LED**
-- **1 Resistor** (220Ω - 470Ω)
-- **Jumper Wires** & **Breadboard**
+- **Raspberry Pi 4B** or **Raspberry Pi 5**
+- **USB Microphone** (Any standard USB audio input device)
+- *(Optional)* External LED circuit (requires code modification to use `gpiozero` instead of internal `sysfs` control)
 
 ## Software Setup
 
-### 1. System Preparation
-Ensure your Raspberry Pi OS is up to date.
+### 1. System Dependencies
+Ensure your Raspberry Pi OS is up to date and install necessary system libraries:
 ```bash
 sudo apt update && sudo apt upgrade -y
 sudo apt install python3-pip python3-venv libportaudio2 -y
 ```
 
 ### 2. Python Environment
-It is recommended to use a virtual environment:
+Create and activate a virtual environment to keep dependencies clean:
 ```bash
-python3 -m venv venv
-source venv/bin/activate
+python3 -m venv .venv
+source .venv/bin/activate
 ```
 
-### 3. Install Dependencies
-This project uses `gpiozero` which handles the hardware differences between Pi 4 and Pi 5 automatically.
+### 3. Install ExecuTorch (Critical Step)
+This project relies on **ExecuTorch** for running the `.pte` model file.
+*Note: The `executorch` python package must be installed specifically for your architecture.*
+
+Follow the [official ExecuTorch installation guide](https://pytorch.org/executorch/stable/getting-started-setup) or try:
+```bash
+pip install executorch torchaudio torch numpy librosa soundfile
+```
+*(If pre-built wheels are not available for your Pi, you may need to build from source or use provided nightly builds.)*
+
+### 4. Install Project Dependencies
 ```bash
 pip install -r requirements.txt
 ```
-*Note: This will install `lgpio` for Pi 5 support and `RPi.GPIO` for Pi 4 support.*
 
-## Hardware Setup
+## Usage Workflow
 
-### LED Connection
-- **GPIO Pin**: GPIO 18 (Physical Pin 12 recommended)
-- **Circuit**: GPIO 18 → Resistor → LED (+) → LED (-) → GND
-- **Note**: You can change the pin number in `led_control.py` if needed.
-
-### Microphone
-- Simply plug the USB microphone into any available USB port.
-- The system will automatically detect and use the USB audio device.
-
-## Usage
-
-### 1. Verification
-Run these quick tests to ensure your hardware is working:
-
-**Test LED:**
-```bash
-python3 led_control.py
-# The LED should blink on and off.
-```
-
-**Test Microphone:**
-```bash
-python3 usb_microphone_driver.py
-# Records 2 seconds of audio to 'test_mic.wav'.
-# Transfer this file to your computer to listen and verify quality.
-```
-
-### 2. Data Collection
-Collect your own voice dataset for training.
+### Step 1: Data Collection
+Record your own voice samples to create a custom dataset.
 ```bash
 python3 voice-recorder.py
 ```
 - Press `1`: Record "Pi on"
 - Press `2`: Record "Pi off"
 - Press `3`: Record Background Noise
-*Aim for at least 25-50 samples per class.*
+*Aim for at least 30-50 samples per class for decent accuracy.*
 
-### 3. Model Training
-(Typically done on a laptop/desktop)
+### Step 2: Training & Export
+Train the model on your dataset and export it to the `.pte` format for ExecuTorch.
 ```bash
-python3 training/training.py --data_dir ./voice_data
+# Ensure your 'voice_data' folder is populated from Step 1
+python3 model_pipeline.py
 ```
+This script will:
+1.  Train a simple 2D CNN (90%+ accuracy is typical).
+2.  Save the best PyTorch model (`keyword_model.pth`).
+3.  Export and quantize the model for ExecuTorch (`keyword_model.pte`).
 
-### 4. Real-Time Inference
-Run this on the Raspberry Pi to control the LED with your voice.
+### Step 3: Deployment (Inference)
+Run the inference script on your Raspberry Pi.
 ```bash
-python3 inference.py --model_path model/weights/best_model.pt
+python3 inference.py --model keyword_model.pte
 ```
+- **Listening...**: Speak "Pi on" or "Pi off".
+- **Action**: The green ACT LED on your Pi should toggle.
+- **Logs**: The terminal will show prediction confidence scores.
+
+## Project Structure
+- `voice-recorder.py`: CLI tool for recording audio samples.
+- `model_pipeline.py`: Training script. Loads data, trains CNN, exports `.pte` file.
+- `inference.py`: Run-time script. Captures audio, preprocesses it, runs model, controls LED.
+- `usb_microphone_driver.py`: Handles audio recording via PyAudio/SoundDevice.
+- `led_control.py`: Manages the Raspberry Pi's internal LED via `/sys/class/leds/ACT`.
 
 ## Troubleshooting
 
-- **LED not blinking?** 
-  - Check your circuit polarity (LED long leg is +).
-  - Verify you are using the correct GPIO pin (default 18).
-- **Microphone not recording?**
-  - Run `lsusb` to verify the Pi sees the device.
-  - Check system volume levels with `alsamixer`.
+**`ModuleNotFoundError: No module named 'executorch'`**
+You must install the ExecuTorch python bindings. This is separate from standard `torch`.
+
+**`Audio too quiet` / `Microphone not found`**
+1.  Run `lsusb` to check if your mic is detected.
+2.  Run `alsamixer` and increase the capture volume for your USB device.
+3.  Ensure you have `portaudio` installed (`sudo apt install libportaudio2`).
+
+**LED not toggling**
+By default, this project controls the **internal ACT LED** (green activity light) to avoid wiring.
+If you want to use an external GPIO LED, modify `led_control.py` to use `gpiozero.LED(18)`.
