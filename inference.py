@@ -59,9 +59,9 @@ class VoicePreprocessor:
         return y
 
     def preprocess(self, audio: np.ndarray) -> np.ndarray:
-        # Just filter and normalize. Do NOT trim silence here.
+        # Match training exactly: ONLY bandpass filtering. 
+        # Do NOT normalize or trim silence here to prevent extreme volume distortion on Pi.
         audio = self.butter_bandpass(audio, self.sample_rate)
-        audio = self.normalize(audio)
         return audio
 
     def extract_features(self, audio: np.ndarray) -> np.ndarray:
@@ -104,6 +104,20 @@ def main():
     print("Listening...")
     print("'Pi On' -> LED ON | 'Pi Off' -> LED OFF")
     
+    # ---- Anti-False-Positive Systems ----
+    # 1) Voice Activity Detection: Only run the model if audio energy suggests speech
+    #    Background hum is typically low-energy; speech has sharp energy spikes.
+    SPEECH_ENERGY_THRESHOLD = 0.03  # Low threshold - just filter dead silence
+    
+    # 2) Consecutive Vote: Require the SAME command predicted N times in a row
+    REQUIRED_VOTES = 1  # Back to instant trigger - model is accurate enough now
+    vote_history = []  # Track last N predictions
+    
+    print("Listening...")
+    print("'Pi On' -> LED ON | 'Pi Off' -> LED OFF")
+    print(f"[Anti-FP] Speech energy threshold: {SPEECH_ENERGY_THRESHOLD}")
+    print(f"[Anti-FP] Required consecutive votes: {REQUIRED_VOTES}")
+    
     try:
         while True:
             if mic:
@@ -114,15 +128,24 @@ def main():
                 time.sleep(2)
                 audio = np.random.uniform(-0.1, 0.1, 32000).astype(np.float32)
 
-            # Check Audio Volume
+            # ---- GATE 1: Dead Silence Check ----
             max_amp = np.max(np.abs(audio))
             if max_amp < 0.01:
-                print(f"Audio too quiet (Max: {max_amp:.4f}). Speak closer!")
+                vote_history.clear()  # Reset votes on silence
+                continue
+            
+            # ---- GATE 2: Voice Activity Detection ----
+            # Calculate RMS energy - speech has much higher energy than ambient noise
+            rms_energy = np.sqrt(np.mean(audio ** 2))
+            if rms_energy < SPEECH_ENERGY_THRESHOLD:
+                print(f"No speech detected (RMS: {rms_energy:.4f}) -> Skipping")
+                vote_history.clear()  # Reset votes on non-speech
+                continue
             
             # Pad to 32000 samples BEFORE feature extraction!
             target_len = 32000
             
-            # Apply basic preprocessing (filter/norm)
+            # Apply basic preprocessing (filter only)
             processed = preprocessor.preprocess(audio)
             
             # Pad/Trim to exact length
@@ -132,11 +155,9 @@ def main():
                 processed = processed[:target_len]
                 
             # Extract Features (MFCC)
-            # Input: (32000,) -> Output: (20, 201)
             features = preprocessor.extract_features(processed)
             
             # Prepare Tensor Input
-            # Shape: (1, 1, 20, 201)
             input_numpy = features[np.newaxis, np.newaxis, :, :].astype(np.float32)
             input_tensor = torch.from_numpy(input_numpy)
             
@@ -151,7 +172,6 @@ def main():
             exp_logits = np.exp(logits - np.max(logits))
             probs = exp_logits / exp_logits.sum()
             
-            # Helper to handle output shape variations
             if probs.ndim == 2:
                 probs = probs[0]
             
@@ -161,16 +181,27 @@ def main():
             classes = ['Pi On', 'Pi Off', 'Background']
             label = classes[pred_idx]
             
-            print(f"Scores: On={probs[0]:.2f} | Off={probs[1]:.2f} | Bg={probs[2]:.2f} -> {label}")
+            print(f"Scores: On={probs[0]:.2f} | Off={probs[1]:.2f} | Bg={probs[2]:.2f} -> {label} (RMS:{rms_energy:.3f})")
 
-            # Action
-            if confidence > 0.4: # Lowered threshold
+            # ---- GATE 3: Confidence Threshold ----
+            if label == 'Background' or confidence < 0.65:
+                vote_history.clear()
+                continue
+            
+            # ---- GATE 4: Consecutive Vote System ----
+            vote_history.append(label)
+            if len(vote_history) > REQUIRED_VOTES:
+                vote_history.pop(0)
+            
+            # Only trigger if the SAME command was predicted N times in a row
+            if len(vote_history) == REQUIRED_VOTES and all(v == vote_history[0] for v in vote_history):
                 if label == 'Pi On' and led:
-                    print("TURNING LED ON")
+                    print("✅ TURNING LED ON (confirmed!)")
                     led.turn_on()
                 elif label == 'Pi Off' and led:
-                    print("TURNING LED OFF")
+                    print("✅ TURNING LED OFF (confirmed!)")
                     led.turn_off()
+                vote_history.clear()  # Reset after action
             
     except KeyboardInterrupt:
         print("\nStopping...")

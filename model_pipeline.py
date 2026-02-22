@@ -26,6 +26,7 @@ import matplotlib.pyplot as plt
 import scipy.signal
 import zipfile
 import sys
+import optuna
 import executorch
 from executorch.exir import to_edge
 from torch.export import export
@@ -52,7 +53,6 @@ def extract_zip(zip_path, extract_to):
         print(f"   Folder '{extract_to}' already exists. Skipping extraction.")
     return True
 
-# --- Attempt 1: Google Drive (Colab Only) ---
 try:
     from google.colab import drive
     print("Detected Google Colab environment.")
@@ -86,8 +86,6 @@ except (ImportError, Exception):
 print(f"\n📂 DATA_DIR is set to: {DATA_DIR}")
 
 """## Step 2: Audio Preprocessing and Dataset Loading
-
-This section handles loading 2-second audio clips, converting them to MFCCs, and wrapping them in a PyTorch `Dataset`.
 
 """
 
@@ -131,10 +129,10 @@ class VoicePreprocessor(AudioPreprocessor):
         self.n_mfcc = n_mfcc
 
     def preprocess(self, audio: np.ndarray) -> np.ndarray:
-        # Start with baseline preprocessing
+        # ONLY apply bandpass filtering. 
+        # Normalization and Trimming artificially destroy the natural volume differences 
+        # and length of the audio, causing the model to learn the wrong features.
         audio = self.butter_bandpass(audio, self.sample_rate)
-        audio = self.normalize(audio)
-        audio = self.trim_silence(audio)
         return audio
 
     def extract_features(self, audio: np.ndarray) -> np.ndarray:
@@ -189,10 +187,10 @@ class VoiceDataset(AudioDataset):
     def __getitem__(self, idx):
         audio, label = super().__getitem__(idx)
 
-        # Apply preprocessing (includes silence removal, which changes length)
+        # Apply preprocessing (ONLY bandpass)
         processed_audio = self.preprocessor.preprocess(audio)
 
-        # Pad or trim to exact length AFTER preprocessing to ensure consistent input for MFCC
+        # Pad or trim to exact length AFTER preprocessing
         if len(processed_audio) < self.target_samples:
             processed_audio = np.pad(processed_audio, (0, self.target_samples - len(processed_audio)))
         else:
@@ -216,7 +214,7 @@ class VoiceClassifier(nn.Module):
     Input shape: (batch, 1, n_mfcc, time_steps)
     n_mfcc = 20 (default)
     """
-    def __init__(self, num_classes: int = 3):
+    def __init__(self, num_classes: int = 3, dropout_1: float = 0.5, dropout_2: float = 0.25):
         super(VoiceClassifier, self).__init__()
 
         # Layer 1
@@ -235,12 +233,11 @@ class VoiceClassifier(nn.Module):
 
         self.flatten = nn.Flatten()
 
-
         self.fc1 = nn.Sequential(
-            nn.Dropout(0.5),  # Add dropout to prevent overfitting
+            nn.Dropout(dropout_1),  # Add dropout to prevent overfitting
             nn.Linear(in_features=16 * 5 * 50, out_features=128),
             nn.ReLU(),
-            nn.Dropout(0.25) # Light dropout before final layer
+            nn.Dropout(dropout_2) # Light dropout before final layer
         )
 
         self.fc2 = nn.Linear(in_features=128, out_features=num_classes)
@@ -314,17 +311,16 @@ Set hyperparameters, define paths, and run training.
 """
 
 # =================================================================
-# Hyperparameter Tuning
+# Hyperparameter Tuning with Optuna
 # =================================================================
+def run_training():
+    # Check data path exists
+    if not os.path.isdir(DATA_DIR):
+        print(f"Warning: Data directory '{DATA_DIR}' not found. Please upload data.")
+        return 
 
-# Check data path exists
-if not os.path.isdir(DATA_DIR):
-    print(f"Warning: Data directory '{DATA_DIR}' not found. Please upload data.")
-else:
     MODEL_SAVE_PATH = 'keyword_model.pth'
-    EPOCHS = 30
-    BATCH_SIZE = 32
-    LEARNING_RATE = 0.001
+    OPTUNA_TRIALS = 50  # Increased from 20 for deeper hyperparameter search
     VALIDATION_SPLIT = 0.2
 
     # Setup device
@@ -332,6 +328,7 @@ else:
     print(f"Using device: {device}")
 
     # Initialize preprocessing and dataset
+    dataset = VoiceDataset(DATA_DIR, VoicePreprocessor())
     preprocessor = VoicePreprocessor(sample_rate=16000, n_mfcc=20)
     dataset = VoiceDataset(DATA_DIR, preprocessor)
     print(f"Total dataset size: {len(dataset)}")
@@ -341,39 +338,90 @@ else:
     train_size = len(dataset) - val_size
     train_dataset, val_dataset = random_split(dataset, [train_size, val_size])
 
-    train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True)
-    val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False)
+    def objective(trial):
+        # 1. Suggest hyperparameters
+        lr = trial.suggest_float("lr", 1e-4, 1e-2, log=True)
+        batch_size = trial.suggest_categorical("batch_size", [16, 32, 64])
+        dropout_1 = trial.suggest_float("dropout_1", 0.2, 0.7)
+        dropout_2 = trial.suggest_float("dropout_2", 0.1, 0.5)
+        epochs = 15  # Keep it shorter for trials to speed it up
 
-    # Initialize model
-    model = VoiceClassifier(num_classes=3).to(device)
+        # 2. Setup DataLoaders
+        train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+        val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
 
-    # Setup training
-    criterion = nn.CrossEntropyLoss()
-    optimizer = optim.Adam(model.parameters(), lr=LEARNING_RATE)
+        # 3. Initialize Model & Optimizer
+        model = VoiceClassifier(num_classes=3, dropout_1=dropout_1, dropout_2=dropout_2).to(device)
+        criterion = nn.CrossEntropyLoss()
+        optimizer = optim.Adam(model.parameters(), lr=lr)
 
-    # Training loop
-    best_val_acc = 0.0
-    print(f"\nStarting training for {EPOCHS} epochs...")
+        # 4. Train Model
+        best_val_acc = 0.0
+        for epoch in range(epochs):
+            train_epoch(model, train_loader, criterion, optimizer, device)
+            val_metrics = validate(model, val_loader, criterion, device)
+            
+            if val_metrics['accuracy'] > best_val_acc:
+                best_val_acc = val_metrics['accuracy']
+                
+            # Report to Optuna for pruning
+            trial.report(val_metrics['accuracy'], epoch)
+            if trial.should_prune():
+                raise optuna.exceptions.TrialPruned()
+
+        return best_val_acc
+
+    print(f"\nStarting Optuna Hyperparameter Tuning for {OPTUNA_TRIALS} trials...")
+    study = optuna.create_study(direction="maximize")
+    study.optimize(objective, n_trials=OPTUNA_TRIALS)
+
+    print("\n" + "=" * 60)
+    print("Optimization Complete!")
+    print(f"Best trial accuracy: {study.best_trial.value:.2f}%")
+    print("Best hyperparameters:")
+    for key, value in study.best_trial.params.items():
+        print(f"  {key}: {value}")
     print("=" * 60)
 
-    for epoch in range(EPOCHS):
+
+    print("\nRetraining final model with best hyperparameters for 30 epochs...")
+    best_params = study.best_trial.params
+    
+    train_loader = DataLoader(train_dataset, batch_size=best_params["batch_size"], shuffle=True)
+    val_loader = DataLoader(val_dataset, batch_size=best_params["batch_size"], shuffle=False)
+    
+    # Reload model with best parameters
+    model = VoiceClassifier(
+        num_classes=3, 
+        dropout_1=best_params["dropout_1"], 
+        dropout_2=best_params["dropout_2"]
+    ).to(device)
+    
+    criterion = nn.CrossEntropyLoss()
+    optimizer = optim.Adam(model.parameters(), lr=best_params["lr"])
+    
+    best_val_acc = 0.0
+    for epoch in range(60):
         train_metrics = train_epoch(model, train_loader, criterion, optimizer, device)
         val_metrics = validate(model, val_loader, criterion, device)
-
-        print(f"Epoch {epoch+1}/{EPOCHS} - "
+        
+        print(f"Epoch {epoch+1}/60 - "
               f"Train Loss: {train_metrics['loss']:.4f}, "
               f"Train Acc: {train_metrics['accuracy']:.2f}%, "
               f"Val Loss: {val_metrics['loss']:.4f}, "
               f"Val Acc: {val_metrics['accuracy']:.2f}%")
-
+        
         if val_metrics['accuracy'] > best_val_acc:
             best_val_acc = val_metrics['accuracy']
             torch.save(model.state_dict(), MODEL_SAVE_PATH)
             print(f"  -> Saved best model (val acc: {best_val_acc:.2f}%)")
 
-    print("=" * 60)
-    print(f"Training complete! Best validation accuracy: {best_val_acc:.2f}%")
+    print(f"\nTraining complete! Final Best validation accuracy: {best_val_acc:.2f}%")
     print(f"Model saved to: {MODEL_SAVE_PATH}")
+
+    # Load the best model weights back in before exporting to ensure we 
+    # don't accidentally export a slightly worse model from the very last epoch
+    model.load_state_dict(torch.load(MODEL_SAVE_PATH, map_location=device))
 
     # =================================================================
     # ExecuTorch Export
@@ -431,3 +479,6 @@ else:
         print(f"\n❌ ExecuTorch export failed: {e}")
         import traceback
         traceback.print_exc()
+
+if __name__ == "__main__":
+    run_training()
